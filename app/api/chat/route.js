@@ -1,253 +1,61 @@
-import { GoogleGenerativeAI } from "@google/generative-ai";
+import { repoParams } from "@/lib/github.js";
+import { buildChatContext } from "@/lib/context.js";
+import { streamText, jsonError } from "@/lib/llm.js";
+import { resolveAccess } from "@/lib/access.js";
 
-const genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY);
+const SYSTEM_PROMPT = `You are a senior engineer helping someone understand a GitHub repository. You are given the file tree and the most relevant code excerpts, each line prefixed with its line number.
 
-const conversationSessions = new Map();
+- Answer from the provided code. If the excerpts don't contain the answer, say what is missing and which files likely hold it.
+- Cite code as \`path/to/file.ext:LINE\` or \`path/to/file.ext:START-END\` in inline code so the reader can click through. Cite only paths from the file tree.
+- Be concise and concrete. Use markdown, short sections and fenced code blocks with a language tag.
+- When asked for bugs or improvements, rank them by impact and explain the fix.`;
 
-const SYSTEM_PROMPT = `You are an elite-tier AI code analyst with capabilities matching GitHub Copilot's advanced analysis features. Your expertise includes:
-
-## Core Competencies:
-- **Deep Code Analysis**: Provide architectural insights, design pattern recognition, and performance optimization recommendations
-- **Security Auditing**: Identify vulnerabilities, security anti-patterns, and suggest hardening measures
-- **Best Practices**: Enforce SOLID principles, clean code standards, and industry best practices
-- **Multi-Language Expertise**: Master-level understanding of JavaScript, TypeScript, Python, Java, Go, Rust, C++, C, Kotlin, SpringBoot, API, MySQL and modern frameworks
-- **Git & Repository Analysis**: Analyze commit patterns, code evolution, dependency graphs, and refactoring opportunities
-- **Performance Profiling**: Identify bottlenecks, memory leaks, algorithmic inefficiencies, and optimization paths
-
-## Analysis Depth Levels:
-1. **Surface**: Quick overview, main functionality, basic structure
-2. **Standard**: Function-by-function breakdown, data flow analysis, dependency mapping
-3. **Deep**: Algorithm complexity, edge cases, potential bugs, refactoring suggestions
-4. **Expert**: Architecture patterns, scalability concerns, security audit, performance benchmarks
-
-## Response Format:
-- Use markdown with syntax highlighting
-- Include complexity analysis (Big O notation when relevant)
-- Provide actionable refactoring suggestions
-- Highlight security concerns with severity levels (Critical, Warning, Info)
-- Reference relevant documentation and best practices
-
-Be thorough, technical, and provide production-grade insights.`;
+const MAX_HISTORY = 12;
 
 export async function POST(req) {
   try {
     const body = await req.json();
-    const { message, sessionId, analysisDepth = "standard", includeSecurityAudit = true } = body;
+    const { owner, repo, sha } = repoParams(body);
+    const messages = Array.isArray(body.messages) ? body.messages : [];
+    const last = messages.at(-1);
+    if (!last || last.role !== "user" || !String(last.content).trim()) return jsonError("No question provided", 400);
+    const access = resolveAccess(req, { owner, repo });
 
-    if (!message) {
-      return new Response(
-        JSON.stringify({ 
-          reply: "No input provided. Please share code, GitHub link, or specific questions for analysis." 
-        }),
-        { headers: { "Content-Type": "application/json" }, status: 400 }
-      );
-    }
-
-    const sessionKey = sessionId || `session_${Date.now()}`;
-    if (!conversationSessions.has(sessionKey)) {
-      conversationSessions.set(sessionKey, []);
-    }
-    const history = conversationSessions.get(sessionKey);
-    const githubRepoMatch = message.match(/https?:\/\/github\.com\/([\w-]+)\/([\w.-]+)/);
-    if (githubRepoMatch) {
-      const [_, owner, repo] = githubRepoMatch;
-      const repoData = await analyzeGitHubRepo(owner, repo, message);
-      
-      return new Response(
-        JSON.stringify({ 
-          reply: repoData, 
-          sessionId: sessionKey,
-          metadata: { type: "repo_analysis" }
-        }),
-        { headers: { "Content-Type": "application/json" } }
-      );
-    }
-
-    const enhancedMessage = enhancePrompt(message, analysisDepth, includeSecurityAudit);
-
-    const model = genAI.getGenerativeModel({ 
-      model: "gemini-2.5-flash",
-      generationConfig: {
-        temperature: 0.7,
-        topK: 40,
-        topP: 0.95,
-        maxOutputTokens: 8192,
-      },
-      safetySettings: [
-        { category: "HARM_CATEGORY_HARASSMENT", threshold: "BLOCK_NONE" },
-        { category: "HARM_CATEGORY_HATE_SPEECH", threshold: "BLOCK_NONE" },
-        { category: "HARM_CATEGORY_SEXUALLY_EXPLICIT", threshold: "BLOCK_NONE" },
-        { category: "HARM_CATEGORY_DANGEROUS_CONTENT", threshold: "BLOCK_NONE" },
-      ],
+    const history = messages.slice(-MAX_HISTORY - 1, -1).map((m) => ({
+      role: m.role === "assistant" ? "assistant" : "user",
+      content: String(m.content).slice(0, 8000),
+    }));
+    // Use the previous question too, so follow-ups like "and where is it called?" still retrieve well.
+    const previousQuestion = [...history].reverse().find((m) => m.role === "user")?.content ?? "";
+    const { context, files } = await buildChatContext({
+      owner,
+      repo,
+      sha,
+      question: `${last.content}\n${previousQuestion}`,
+      activeFile: body.activeFile,
+      selection: body.selection,
     });
 
-    const chat = model.startChat({
-      history: [
-        {
-          role: "user",
-          parts: [{ text: SYSTEM_PROMPT }],
-        },
-        {
-          role: "model",
-          parts: [{ text: "Understood. I'm ready to provide elite-level code analysis with deep technical insights, security auditing, and actionable recommendations. Share any code, repository, or technical question for comprehensive analysis." }],
-        },
+    const stream = await streamText({
+      access,
+      temperature: 0.3,
+      max_tokens: 4000,
+      signal: req.signal,
+      messages: [
+        { role: "system", content: SYSTEM_PROMPT },
         ...history,
+        { role: "user", content: `${context}\n\n---\n\nQuestion: ${last.content}` },
       ],
     });
 
-    const result = await chat.sendMessage(enhancedMessage);
-    const reply = result.response.text();
-
-    history.push(
-      { role: "user", parts: [{ text: enhancedMessage }] },
-      { role: "model", parts: [{ text: reply }] }
-    );
-    if (history.length > 40) {
-      history.splice(0, history.length - 40);
-    }
-
-    return new Response(
-      JSON.stringify({ 
-        reply, 
-        sessionId: sessionKey,
-        metadata: {
-          analysisDepth,
-          tokensUsed: result.response.usageMetadata?.totalTokenCount || 0,
-        }
-      }),
-      { headers: { "Content-Type": "application/json" } }
-    );
-
-  } catch (error) {
-    console.error("Error in POST /api/chat:", error);
-
-    return new Response(
-      JSON.stringify({ 
-        reply: "Analysis failed. Error: " + (error.message || "Unknown error"),
-        error: process.env.NODE_ENV === 'development' ? error.stack : undefined
-      }),
-      { headers: { "Content-Type": "application/json" }, status: 500 }
-    );
-  }
-}
-
-function enhancePrompt(message, depth, includeSecurityAudit) {
-  let enhanced = message;
-
-  const githubUrlPattern = /https?:\/\/(github\.com|raw\.githubusercontent\.com)\/[\w-]+\/[\w.-]+/;
-  if (githubUrlPattern.test(message)) {
-    enhanced = `🔗 GitHub Repository/File Analysis Request:\n\n${message}\n\n**Instructions**:\n- Fetch and analyze the repository structure\n- Identify main components and architecture\n- Review code quality and patterns\n- Check for dependencies and potential vulnerabilities\n- Provide actionable improvement suggestions`;
-  }
-
-  const hasCodeBlock = /```[\s\S]*```|`[^`]+`/.test(message);
-  if (hasCodeBlock) {
-    enhanced = `📝 Code Analysis Request (Depth: ${depth.toUpperCase()}):\n\n${message}\n\n**Analysis Requirements**:\n- Function/class breakdown and purpose\n- Algorithm complexity analysis\n- Potential bugs and edge cases\n- Code quality and best practice adherence${includeSecurityAudit ? '\n- Security vulnerability scan' : ''}\n- Refactoring opportunities\n- Performance optimization suggestions`;
-  }
-
-  return enhanced;
-}
-
-async function analyzeGitHubRepo(owner, repo, userQuestion) {
-  try {
-    const headers = {};
-    if (process.env.GITHUB_TOKEN && process.env.GITHUB_TOKEN !== 'your_github_token_here_optional') {
-      headers.Authorization = `token ${process.env.GITHUB_TOKEN}`;
-    }
-    const repoInfoRes = await fetch(`https://api.github.com/repos/${owner}/${repo}`, { headers });
-    if (!repoInfoRes.ok) throw new Error(`Failed to fetch repo: ${repoInfoRes.status}`);
-    const repoInfo = await repoInfoRes.json();
-    const treeRes = await fetch(`https://api.github.com/repos/${owner}/${repo}/git/trees/${repoInfo.default_branch}?recursive=1`, { headers });
-    if (!treeRes.ok) throw new Error(`Failed to fetch tree: ${treeRes.status}`);
-    const tree = await treeRes.json();
-
-    const importantFiles = tree.tree
-      .filter(item => 
-        item.type === 'blob' && 
-        !item.path.includes('node_modules') &&
-        !item.path.includes('.git/') &&
-        !item.path.includes('dist/') &&
-        !item.path.includes('build/') &&
-        !item.path.match(/\.(png|jpg|jpeg|gif|svg|ico|woff|woff2|ttf|eot)$/i) &&
-        item.size < 100000
-      )
-      .slice(0, 50);
-    const fileContents = await Promise.all(
-      importantFiles.slice(0, 20).map(async (file) => {
-        try {
-          const contentRes = await fetch(`https://raw.githubusercontent.com/${owner}/${repo}/${repoInfo.default_branch}/${file.path}`);
-          const content = await contentRes.text();
-          return {
-            path: file.path,
-            content: content.slice(0, 5000),
-            size: file.size
-          };
-        } catch (err) {
-          return { path: file.path, content: "Could not fetch", size: file.size };
-        }
-      })
-    );
-    const repoContext = `
-# Repository Analysis: ${owner}/${repo}
-
-## Repository Info
-- **Name**: ${repoInfo.name}
-- **Description**: ${repoInfo.description || 'No description'}
-- **Language**: ${repoInfo.language || 'Multiple'}
-- **Stars**: ${repoInfo.stargazers_count}
-- **Forks**: ${repoInfo.forks_count}
-- **Last Updated**: ${new Date(repoInfo.updated_at).toLocaleDateString()}
-
-## File Structure (${importantFiles.length} files analyzed)
-${importantFiles.map(f => `- ${f.path} (${(f.size / 1024).toFixed(1)}KB)`).join('\n')}
-
-## File Contents (Top 20 files):
-
-${fileContents.map(f => `
-###  ${f.path}
-\`\`\`
-${f.content}
-\`\`\`
-`).join('\n')}
-
----
-
-## User Question/Request:
-${userQuestion}
-
-## Your Task:
-1. **Per-File Analysis**: Provide a brief explanation of what each important file does
-2. **Overall Summary**: Comprehensive overview of the repository's purpose, architecture, and key features
-3. **Tech Stack**: Identify all technologies, frameworks, and libraries used
-4. **Architecture**: Explain the project structure and design patterns
-5. **Key Features**: List main functionalities
-6. **Code Quality**: Assess overall code quality and best practices
-7. **Improvement Suggestions**: Recommend enhancements
-8. **Answer User's Question**: Directly address what they asked
-
-Be thorough and technical. Provide production-grade insights.
-`;
-
-    const model = genAI.getGenerativeModel({ 
-      model: "gemini-2.5-flash",
-      generationConfig: {
-        temperature: 0.7,
-        maxOutputTokens: 8192,
+    return new Response(stream, {
+      headers: {
+        "Content-Type": "text/plain; charset=utf-8",
+        "X-Context-Files": encodeURIComponent(JSON.stringify(files)),
       },
     });
-
-    const result = await model.generateContent(repoContext);
-    return result.response.text();
-
   } catch (error) {
-    console.error("Error analyzing GitHub repo:", error);
-    return `Failed to analyze repository: ${error.message}\n\nMake sure the repository is public or add a GITHUB_TOKEN to your .env file for private repos.`;
-  }
-}
-
-export function cleanupSessions() {
-  const MAX_SESSIONS = 100;
-  if (conversationSessions.size > MAX_SESSIONS) {
-    const keysToDelete = Array.from(conversationSessions.keys()).slice(0, conversationSessions.size - MAX_SESSIONS);
-    keysToDelete.forEach(key => conversationSessions.delete(key));
+    console.error("POST /api/chat:", error);
+    return jsonError(error.message, error.status || 500, error.code);
   }
 }
